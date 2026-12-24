@@ -10,9 +10,8 @@ from sklearn.tree import DecisionTreeClassifier
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from build_games import is_no_show  # noqa: E402
 from evaluate import accuracy, log_loss  # noqa: E402
-from features import EXPECTATION_END, FEATURES, H2H_PRIOR, build, expected_score  # noqa: E402
+from features import EXPECTATION_END, FEATURES, build, expected_curve, with_ratings  # noqa: E402
 from split import TEST_START, load_test, load_train, rolling_folds  # noqa: E402
 
 DATA = ROOT / "data" / "processed"
@@ -37,10 +36,11 @@ def saved():
 
 
 def sabotage(features):
-    """Deliberate leak: add the game's own result to the score."""
+    """Deliberate leak: add the game's own result to the hot-hand features."""
     points = features["result"].map(POINTS)
-    return features.assign(white_score=features["white_score"] + points,
-                           black_score=features["black_score"] + 1 - points)
+    out = features.assign(white_hot=features["white_hot"] + points,
+                          black_hot=features["black_hot"] + 1 - points)
+    return out.assign(hot_diff=out["white_hot"] - out["black_hot"])
 
 
 def split_at(games, cut):
@@ -73,7 +73,7 @@ def test_rewriting_the_future_changes_nothing(games, built, cut):
     rebuilt = build(rewrite(games, from_here))
     assert moved(built, rebuilt, games.loc[~after, "url"]) == []
     # Later features must react, or this test would prove nothing.
-    assert {"score_diff", "streak_diff", "hot_diff", "white_vs_first", "h2h_residual"} <= set(
+    assert {"hot_diff", "form_diff", "white_vs_first", "white_vs_third"} <= set(
         moved(built, rebuilt, games.loc[after, "url"]))
 
 
@@ -96,71 +96,57 @@ def test_each_round_starts_after_the_previous_one_has_finished(games):
 
 
 # 4. Independent recount
-def recount(games, g):
+def recount(games, g, edge, slope):
     """Recalculate one game's features from the raw history, one player at a time."""
-    history = games[(games["event_date"] < g.event_date)
-                    | ((games["event_date"] == g.event_date) & (games["round"] < g.round))]
-    event = history[history["event_date"] == g.event_date]
-    points = event["result"].map(POINTS)
-    totals = pd.concat([points.groupby(event["white"]).sum(),
-                        (1 - points).groupby(event["black"]).sum()]).groupby(level=0).sum()
+    def expected(own_elo, opponent_elo, is_white):
+        logit = np.where(is_white, edge, -edge) + slope * (own_elo - opponent_elo) / 400
+        return 1 / (1 + np.exp(-logit))
+
+    today = games[(games["event_date"] == g.event_date) & (games["round"] < g.round)]
+    earlier = games[(games["event_date"] < g.event_date) & ~games["no_show"]]
+    points = today["result"].map(POINTS)
+    totals = pd.concat([points.groupby(today["white"]).sum(),
+                        (1 - points).groupby(today["black"]).sum()]).groupby(level=0).sum()
     out = {}
     for side in ("white", "black"):
-        p = getattr(g, side)
-        own = event[((event["white"] == p) | (event["black"] == p)) & ~event["no_show"]]
-        is_white = own["white"] == p
-        got = own["result"].map(POINTS).where(is_white, 1 - own["result"].map(POINTS))
-        expected = own["expected"].where(is_white, 1 - own["expected"])
-        run = 0
-        for x in got[::-1]:
-            if x == 0.5 or (run and (x == 1) != (run > 0)):
-                break
-            run += 1 if x == 1 else -1
+        p, elo_now = getattr(g, side), getattr(g, f"{side}_pre_elo")
+
+        def own_games(frame):
+            own = frame[(frame["white"] == p) | (frame["black"] == p)]
+            own = own.sort_values(["event_date", "round"])
+            is_white = own["white"] == p
+            got = own["result"].map(POINTS)
+            return (got.where(is_white, 1 - got),
+                    own["white_elo"].where(is_white, own["black_elo"]),
+                    own["black_elo"].where(is_white, own["white_elo"]), is_white)
+
+        got, own_elo, opponent, is_white = own_games(today[~today["no_show"]])
+        out[f"{side}_hot"] = (got - expected(own_elo, opponent, is_white)).sum()
+        got, _, opponent, is_white = (x.tail(33) for x in own_games(earlier))
+        out[f"{side}_form"] = (got - expected(elo_now, opponent, is_white)).sum() / (len(got) + 10)
         others = totals.drop(p, errors="ignore").sort_values(ascending=False)
-        out[f"{side}_score"] = totals.get(p, 0.0)
-        out[f"{side}_streak"] = run
-        out[f"{side}_hot"] = (got - expected).sum()
-        out[f"{side}_vs_first"] = out[f"{side}_score"] - others.iloc[0]
-        out[f"{side}_vs_third"] = out[f"{side}_score"] - others.iloc[2]
-    for name in ("score", "streak", "hot"):
+        out[f"{side}_vs_first"] = totals.get(p, 0.0) - others.iloc[0]
+        out[f"{side}_vs_third"] = totals.get(p, 0.0) - others.iloc[2]
+    for name in ("hot", "form"):
         out[f"{name}_diff"] = out[f"white_{name}"] - out[f"black_{name}"]
-    met = history[~history["no_show"] & (
-        ((history["white"] == g.white) & (history["black"] == g.black))
-        | ((history["white"] == g.black) & (history["black"] == g.white)))]
-    residual = met["result"].map(POINTS) - met["expected"]
-    out["h2h_games"] = len(met)
-    out["h2h_residual"] = residual.where(met["white"] == g.white, -residual).sum() / (
-        len(met) + H2H_PRIOR)
     out["elo_diff"] = g.white_pre_elo - g.black_pre_elo
     out["avg_elo"] = (g.white_pre_elo + g.black_pre_elo) / 2
-    out["round"] = g.round
-    late = g.round >= 10
-    out["leader_late"] = int(late and max(out["white_vs_first"], out["black_vs_first"]) > 0)
-    out["chaser_late"] = int(late and any(
-        -1 <= out[f"{s}_vs_third"] <= -0.5 for s in ("white", "black")))
     return out
 
 
 def recount_mismatches(games, features):
-    games = games.assign(no_show=is_no_show(games))
-    games["expected"] = expected_score(games)
-    late = features[features["round"] >= 10]
-    pools = [features.sample(100, random_state=0),
-             late[late["leader_late"] == 1].sample(20, random_state=0),
-             features[features["h2h_games"] >= 2].sample(30, random_state=0)]
-    sample = pd.concat(pools).drop_duplicates("url").set_index("url")
-    rows = games[games["url"].isin(sample.index)]
+    games = with_ratings(games)
+    curve = expected_curve(games)
+    sample = features.sample(150, random_state=0).set_index("url")
     wrong = set()
-    for g in rows.itertuples():
-        for name, value in recount(games, g).items():
-            if abs(value - sample.loc[g.url, name]) > 1e-4:
-                wrong.add(name)
+    for g in games[games["url"].isin(sample.index)].itertuples():
+        values = recount(games, g, *curve)
+        assert set(values) == set(FEATURES)
+        wrong |= {f for f, v in values.items() if abs(v - sample.loc[g.url, f]) > 1e-4}
     return wrong
 
 
-def test_recount_covers_every_feature_and_matches(games, saved):
-    g = next(games[games["round"] == 5].assign(no_show=False, expected=0.5).itertuples())
-    assert set(recount(games.assign(no_show=False, expected=0.5), g)) == set(FEATURES)
+def test_independent_recount_matches(games, saved):
     assert recount_mismatches(games, saved) == set()
 
 
@@ -222,9 +208,7 @@ def test_split_boundaries(saved):
 def test_sabotage_is_caught(games, built, saved, coin_flips):
     from_here, after = split_at(games, CUTS[0])
     rebuilt = build(rewrite(games, from_here))
-    assert "white_score" in moved(sabotage(built), sabotage(rebuilt), games.loc[~after, "url"])
-    assert "white_score" in recount_mismatches(games, sabotage(saved))
+    assert "white_hot" in moved(sabotage(built), sabotage(rebuilt), games.loc[~after, "url"])
+    assert "white_hot" in recount_mismatches(games, sabotage(saved))
     assert score_on_coin_flips(sabotage(coin_flips)) > 0.52
-    leaked = sabotage(saved)
-    leaked["score_diff"] = leaked["white_score"] - leaked["black_score"]
-    assert single_feature_scores(leaked).index[0] == "score_diff"
+    assert single_feature_scores(sabotage(saved)).index[0] == "hot_diff"

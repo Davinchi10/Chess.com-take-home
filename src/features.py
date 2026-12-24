@@ -3,12 +3,15 @@
 Games are replayed in order. For each round, features are computed for every game
 first, and only then are that round's results added to the history.
 
-"Residual" means points scored minus points expected from the ratings, so a strong
-player beating weak opponents is not mistaken for a player on a hot streak.
-No-show wins count towards the tournament score, as they do in the event, but not
-towards streaks or residuals because no real game was played.
+"hot"  = points scored minus points expected from the ratings, in this event so far.
+"form" = the same over a player's last 33 games in earlier Titled Tuesdays, but
+         judged against their CURRENT rating. If the rating has already caught up
+         with strong results, those results no longer count as good form.
+
+No-show wins count towards the standings, as they do in the event, but not towards
+hot or form because no real game was played.
 """
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import numpy as np
 import pandas as pd
@@ -17,48 +20,55 @@ from sklearn.linear_model import LogisticRegression
 from build_games import GZIP, OUT, is_no_show
 
 POINTS = {"win": 1.0, "draw": 0.5, "loss": 0.0}
-# Expected scores are fitted on games before the first validation fold.
+# The expected-score curve is fitted on games before the first validation fold.
 EXPECTATION_END = "2026-04-14"
-H2H_PRIOR = 2  # shrinks head-to-head towards zero when there are few meetings
-LATE_ROUND = 10  # the last two rounds, when standings may change how players approach a game
+FORM_GAMES = 33  # about three events
+FORM_PRIOR = 10  # shrinks form towards zero when a player has few past games
 
 KEYS = ["event_date", "event", "round", "url", "white", "black", "result"]
 FEATURES = [
-    "elo_diff", "avg_elo", "round",
-    "white_score", "black_score", "score_diff",
-    "white_streak", "black_streak", "streak_diff",
+    "elo_diff", "avg_elo",
+    "white_form", "black_form", "form_diff",
     "white_hot", "black_hot", "hot_diff",
     "white_vs_first", "black_vs_first", "white_vs_third", "black_vs_third",
-    "leader_late", "chaser_late",
-    "h2h_games", "h2h_residual",
 ]
 
 
-def expected_score(games):
-    """White's expected points given the rating difference."""
-    # Round 1 has no pre-game rating. Its post-game rating is a close stand-in and is
-    # only ever used as history for later rounds.
-    white = games["white_pre_elo"].fillna(games["white_post_elo"])
-    black = games["black_pre_elo"].fillna(games["black_post_elo"])
-    x = ((white - black) / 400).to_numpy()[:, None]
-    y = games["result"].map(POINTS).to_numpy()
-    fit = ((games["event_date"] < EXPECTATION_END) & games["elo_diff"].notna()
-           & ~games["no_show"]).to_numpy()
+def with_ratings(games):
+    """Add the ratings used as history, and mark no-shows."""
+    # A player's first game in an event has no pre-game rating (round 1 and late
+    # joiners). Those games are never predicted. Their post-game rating is a close
+    # stand-in, used only as history for later rounds and events.
+    return games.assign(
+        no_show=is_no_show(games),
+        white_elo=games["white_pre_elo"].fillna(games["white_post_elo"]),
+        black_elo=games["black_pre_elo"].fillna(games["black_post_elo"]))
+
+
+def expected_curve(games):
+    """Fit White's expected points: sigmoid(edge + slope * rating difference / 400)."""
+    use = games[(games["event_date"] < EXPECTATION_END) & (games["round"] >= 2)
+                & games["elo_diff"].notna() & ~games["no_show"]]
+    x = (use["elo_diff"] / 400).to_numpy()[:, None]
+    y = use["result"].map(POINTS).to_numpy()
     # A draw is half a win and half a loss.
-    n = fit.sum()
     model = LogisticRegression().fit(
-        np.vstack([x[fit], x[fit]]), np.r_[np.ones(n), np.zeros(n)],
-        sample_weight=np.r_[y[fit], 1 - y[fit]])
-    return model.predict_proba(x)[:, 1]
+        np.vstack([x, x]), np.r_[np.ones(len(y)), np.zeros(len(y))],
+        sample_weight=np.r_[y, 1 - y])
+    return model.intercept_[0], model.coef_[0, 0]
 
 
-def next_streak(streak, points):
-    """Wins count up, losses count down, and a draw resets to zero."""
-    if points == 1:
-        return max(streak, 0) + 1
-    if points == 0:
-        return min(streak, 0) - 1
-    return 0
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
+
+
+def form(history, elo_now, edge, slope):
+    """Average points above expectation, as if today's rating had applied then."""
+    if not history:
+        return 0.0
+    points, opponent_elo, color = np.array(history).T  # color: +1 White, -1 Black
+    expected = sigmoid(color * edge + slope * (elo_now - opponent_elo) / 400)
+    return (points - expected).sum() / (len(history) + FORM_PRIOR)
 
 
 def gap_to_place(ranking, player, points, place):
@@ -67,58 +77,43 @@ def gap_to_place(ranking, player, points, place):
     return points - others[place - 1] if len(others) >= place else 0.0
 
 
-def add_scenarios(out):
-    """Flags for late games where the standings could change how a player plays."""
-    late = out["round"] >= LATE_ROUND
-    # Sole leader: a draw may be enough to stay ahead.
-    out["leader_late"] = (late & ((out["white_vs_first"] > 0) | (out["black_vs_first"] > 0))).astype(int)
-    # Just outside the top three, within one win of it.
-    chasing = [out[f"{s}_vs_third"].between(-1, -0.5) for s in ("white", "black")]
-    out["chaser_late"] = (late & (chasing[0] | chasing[1])).astype(int)
-    return out
-
-
 def build(games):
-    games = games.assign(no_show=is_no_show(games))
-    games["expected"] = expected_score(games)
-    h2h = defaultdict(lambda: [0, 0.0])  # games, residual for the first name
+    games = with_ratings(games)
+    edge, slope = expected_curve(games)
+    games["expected"] = sigmoid(edge + slope * (games["white_elo"] - games["black_elo"]) / 400)
+    past = defaultdict(lambda: deque(maxlen=FORM_GAMES))
     rows = []
     for _, event in games.groupby("event_date", sort=True):
-        score, streak, hot = defaultdict(float), defaultdict(int), defaultdict(float)
+        score, hot = defaultdict(float), defaultdict(float)
         for _, rnd in event.groupby("round", sort=True):
             rnd = list(rnd.itertuples(index=False))
             ranking = sorted(((s, p) for p, s in score.items()), reverse=True)[:4]
             for g in rnd:
                 f = {"url": g.url}
-                for side, p in (("white", g.white), ("black", g.black)):
-                    f[f"{side}_score"] = score[p]
-                    f[f"{side}_streak"] = streak[p]
+                for side, p, elo in (("white", g.white, g.white_pre_elo),
+                                     ("black", g.black, g.black_pre_elo)):
+                    f[f"{side}_form"] = form(past[p], elo, edge, slope)
                     f[f"{side}_hot"] = hot[p]
                     f[f"{side}_vs_first"] = gap_to_place(ranking, p, score[p], 1)
                     f[f"{side}_vs_third"] = gap_to_place(ranking, p, score[p], 3)
-                first, second = sorted((g.white, g.black))
-                n, resid = h2h[first, second]
-                f["h2h_games"] = n
-                f["h2h_residual"] = (resid if g.white == first else -resid) / (n + H2H_PRIOR)
                 rows.append(f)
             for g in rnd:
                 points = POINTS[g.result]
                 score[g.white] += points
                 score[g.black] += 1 - points
-                if g.no_show:
-                    continue
-                resid = points - g.expected
-                for p, pts, r in ((g.white, points, resid), (g.black, 1 - points, -resid)):
-                    streak[p] = next_streak(streak[p], pts)
-                    hot[p] += r
-                first, second = sorted((g.white, g.black))
-                h2h[first, second][0] += 1
-                h2h[first, second][1] += resid if g.white == first else -resid
+                if not g.no_show:
+                    hot[g.white] += points - g.expected
+                    hot[g.black] -= points - g.expected
+        # Form covers earlier events only, so it is updated once the event is over.
+        for g in event[~event["no_show"]].itertuples(index=False):
+            points = POINTS[g.result]
+            past[g.white].append((points, g.black_elo, 1))
+            past[g.black].append((1 - points, g.white_elo, -1))
     out = games.merge(pd.DataFrame(rows), on="url", validate="one_to_one")
-    for name in ("score", "streak", "hot"):
+    for name in ("hot", "form"):
         out[f"{name}_diff"] = out[f"white_{name}"] - out[f"black_{name}"]
     out["avg_elo"] = (out["white_pre_elo"] + out["black_pre_elo"]) / 2
-    return add_scenarios(out)
+    return out
 
 
 def main():

@@ -1,0 +1,5 @@
+model,log_loss,accuracy,brier,calibration_error
+average rates,0.93065,0.48067,0.57606,0.01044
+baseline (Elo only),0.80701,0.67475,0.47044,0.00845
+logistic regression,0.80244,0.67461,0.46815,0.00922
+LightGBM,0.80044,0.67484,0.46733,0.00932

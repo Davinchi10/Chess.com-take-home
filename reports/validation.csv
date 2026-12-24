@@ -1,0 +1,21 @@
+model,fold,log_loss,accuracy,brier,calibration_error
+baseline (Elo only),1,0.82024,0.6652,0.47782,0.01072
+baseline (Elo only),2,0.82331,0.66058,0.48213,0.01319
+baseline (Elo only),3,0.81546,0.66605,0.47791,0.01278
+baseline (Elo only),4,0.81346,0.66646,0.47633,0.01053
+"logistic, all features",1,0.81498,0.66542,0.47532,0.00932
+"logistic, all features",2,0.81667,0.66188,0.4786,0.01063
+"logistic, all features",3,0.81079,0.66615,0.47562,0.01089
+"logistic, all features",4,0.81047,0.6661,0.47464,0.00949
+"LightGBM, 7 leaves",1,0.81448,0.66553,0.47486,0.01277
+"LightGBM, 7 leaves",2,0.81728,0.66086,0.47913,0.01037
+"LightGBM, 7 leaves",3,0.80846,0.66636,0.47461,0.00955
+"LightGBM, 7 leaves",4,0.80974,0.66637,0.47467,0.00787
+"LightGBM, 15 leaves",1,0.81523,0.66531,0.47508,0.01366
+"LightGBM, 15 leaves",2,0.81791,0.66067,0.47947,0.00862
+"LightGBM, 15 leaves",3,0.80875,0.66595,0.47476,0.0072
+"LightGBM, 15 leaves",4,0.80998,0.66628,0.47479,0.00736
+"LightGBM, 31 leaves",1,0.81585,0.66564,0.47533,0.01396
+"LightGBM, 31 leaves",2,0.8193,0.6603,0.48015,0.01025
+"LightGBM, 31 leaves",3,0.80974,0.66543,0.4753,0.00839
+"LightGBM, 31 leaves",4,0.80991,0.66646,0.47482,0.01032

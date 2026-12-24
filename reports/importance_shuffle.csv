@@ -1,0 +1,13 @@
+feature,logistic,lightgbm
+elo_diff,0.273202,0.251161
+avg_elo,0.002557,0.003086
+white_form,0.000878,0.000296
+black_form,0.000528,0.000147
+form_diff,0.001368,0.003032
+white_hot,0.000459,2.7e-05
+black_hot,0.000301,0.000248
+hot_diff,0.000375,9.9e-05
+white_vs_first,0.007828,6e-06
+black_vs_first,0.002725,0.000164
+white_vs_third,0.003199,2e-06
+black_vs_third,0.007301,5.6e-05

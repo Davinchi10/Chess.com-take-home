@@ -1,0 +1,11 @@
+model,group,lost_if_removed,lost_error,gained_over_elo,gained_error
+logistic,rating difference,0.067204,0.001887,,
+logistic,average rating,0.000547,0.000165,0.001749,0.000286
+logistic,form,0.002684,0.000372,0.002571,0.000375
+logistic,hot hand,0.000334,0.000179,0.001066,0.00025
+logistic,standings,7.4e-05,6.7e-05,0.001291,0.00029
+lightgbm,rating difference,0.049926,0.001519,,
+lightgbm,average rating,0.000545,0.000211,0.002444,0.000397
+lightgbm,form,0.002582,0.000377,0.002673,0.00036
+lightgbm,hot hand,0.000232,0.000126,0.00155,0.000318
+lightgbm,standings,0.000131,0.000107,0.002484,0.0004
