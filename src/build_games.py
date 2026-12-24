@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
+GZIP = {"method": "gzip", "mtime": 0}  # identical data gives identical files
 RAW = ROOT / "data" / "raw"
 OUT = ROOT / "data" / "processed"
 DRAWS = {"agreed", "repetition", "stalemate", "insufficient", "50move", "timevsinsufficient"}
@@ -91,23 +92,27 @@ def add_pregame_elo(games):
     return games
 
 
+def is_no_show(games):
+    timed_out = (games["ended_by"] == "timeout") & (games["moves_played"] <= NO_SHOW_MAX_MOVE)
+    resigned_unplayed = (games["ended_by"] == "resigned") & (games["moves_played"] == 0)
+    return timed_out | resigned_unplayed
+
+
 def main():
     games = load_games()
     assert games["url"].is_unique, "duplicate games"
     games = add_pregame_elo(games).sort_values(["event_date", "round", "start_time", "url"])
     OUT.mkdir(parents=True, exist_ok=True)
     # All rounds, including post-game columns: for building history features only.
-    games.to_csv(OUT / "all_games.csv.gz", index=False)
+    games.to_csv(OUT / "all_games.csv.gz", index=False, compression=GZIP)
     # Rows to predict: round 2 onwards, both ratings known, actually played, and
     # without post-game columns.
     usable = games[(games["round"] >= 2) & games["elo_diff"].notna()]
-    timed_out = (usable["ended_by"] == "timeout") & (usable["moves_played"] <= NO_SHOW_MAX_MOVE)
-    resigned_unplayed = (usable["ended_by"] == "resigned") & (usable["moves_played"] == 0)
-    no_show = timed_out | resigned_unplayed
+    no_show = is_no_show(usable)
     usable = usable[~no_show]
     usable = usable.drop(columns=["white_post_elo", "black_post_elo", "end_time",
                                   "moves_played", "ended_by"])
-    usable.to_csv(OUT / "games.csv.gz", index=False)
+    usable.to_csv(OUT / "games.csv.gz", index=False, compression=GZIP)
     print(f"{games['event'].nunique()} events, {len(games)} games, "
           f"{no_show.sum()} no-shows removed, "
           f"{len(usable)} usable from round 2")
